@@ -42,3 +42,4 @@
 - Double-check polarity when connecting the battery.  
 - If you experience issues with pairing, try resetting the ESP32-H2 module and pairing again.  
 - Holding the **BOOT** button for approximately **1.5 seconds** will reset the device and put it into pairing mode.   
+- If your board is marked **Bumblebee-V04**, see [Bumblebee-V04 measurements](bumblebee_v04_measurements.md) for the motor wiring.
