@@ -19,8 +19,102 @@ static const char *TAG = "ESP_ZB";
 
 bool zb_connected = false;
 
+/* ZBOSS poll-control API (libzboss_stack.ed). Declared here instead of including
+ * zboss_api.h, which clashes with the esp-zigbee-lib headers. zb_time_t is 64-bit. */
+extern void zb_zdo_pim_set_long_poll_interval(uint64_t ms);
+extern void zb_zdo_pim_start_turbo_poll_continuous(uint64_t turbo_poll_timeout_ms);
+extern void zb_zdo_pim_turbo_poll_continuous_leave(uint8_t param);
+extern void zb_zdo_pim_permit_turbo_poll(bool permit);
+
 static void bdb_start_top_level_commissioning_cb(uint8_t mode_mask) {
   ESP_RETURN_ON_FALSE(esp_zb_bdb_start_top_level_commissioning(mode_mask) == ESP_OK, , TAG, "Failed to start Zigbee commissioning");
+}
+
+/* Stay awake from start-up until the first (re)join result, so the join is not slowed
+ * down by light sleep and its outcome shows up in the USB log. */
+#ifdef CONFIG_PM_ENABLE
+static esp_pm_lock_handle_t join_pm_lock = NULL;
+static bool join_pm_lock_held = false;
+#endif
+
+static void stay_awake(bool awake) {
+#ifdef CONFIG_PM_ENABLE
+  if (join_pm_lock == NULL &&
+      esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "zb_join", &join_pm_lock) != ESP_OK) {
+    return;
+  }
+  if (awake && !join_pm_lock_held) {
+    esp_pm_lock_acquire(join_pm_lock);
+    join_pm_lock_held = true;
+  } else if (!awake && join_pm_lock_held) {
+    esp_pm_lock_release(join_pm_lock);
+    join_pm_lock_held = false;
+  }
+#endif
+}
+
+static void start_fast_poll(void);
+
+/* Recovery after a failed (re)join.
+ * DEVICE_REBOOT/FIRST_START with an error does not always mean "off the network": at
+ * boot the first rejoin attempt can fail while the stack's fallback attempt succeeds a
+ * moment later (the device announces itself). Other times, e.g. after losing the parent,
+ * the stack gives up and does nothing more, so a sleepy device stays silent until it is
+ * power-cycled. So: check esp_zb_bdb_dev_joined() a little later; if still off the
+ * network, wait (doubling across restarts, kept in RTC memory) and restart the chip,
+ * which is what reinserting the battery does. */
+#define RESTART_MAGIC 0xA1B2C3D4u
+static RTC_NOINIT_ATTR uint32_t restart_magic;
+static RTC_NOINIT_ATTR uint32_t restart_delay_ms;
+
+static void connection_check_cb(uint8_t restart_due);
+
+static void network_online(void) {
+  zb_connected = true;
+  restart_magic = 0;
+  esp_zb_scheduler_alarm_cancel(connection_check_cb, 0);
+  esp_zb_scheduler_alarm_cancel(connection_check_cb, 1);
+  stay_awake(false);
+  start_fast_poll();
+}
+
+static void connection_check_cb(uint8_t restart_due) {
+  if (esp_zb_bdb_dev_joined()) {
+    ESP_LOGI(TAG, "On the network (short address 0x%04hx)", esp_zb_get_short_address());
+    network_online();
+    return;
+  }
+  if (restart_due) {
+    ESP_LOGW(TAG, "Still off the network, restarting");
+    esp_restart();
+  }
+  if (restart_magic != RESTART_MAGIC || esp_reset_reason() == ESP_RST_POWERON) {
+    restart_delay_ms = RESTART_DELAY_MIN_MS;
+  } else if (restart_delay_ms < RESTART_DELAY_MAX_MS) {
+    restart_delay_ms = restart_delay_ms * 2 > RESTART_DELAY_MAX_MS ? RESTART_DELAY_MAX_MS : restart_delay_ms * 2;
+  }
+  restart_magic = RESTART_MAGIC;
+  ESP_LOGW(TAG, "Off the network, restart in %" PRIu32 " s unless it rejoins", restart_delay_ms / 1000);
+  esp_zb_scheduler_alarm(connection_check_cb, 1, restart_delay_ms);
+}
+
+static void restore_long_poll_cb(uint8_t param) {
+  (void)param;
+  zb_zdo_pim_turbo_poll_continuous_leave(0);
+  zb_zdo_pim_set_long_poll_interval(LONG_POLL_INTERVAL_MS);
+  ESP_LOGI(TAG, "Fast poll finished, long poll interval %d ms", LONG_POLL_INTERVAL_MS);
+}
+
+/* Poll often for a while so the coordinator can interview the device. Turbo poll
+ * (adaptive, sub-second) does the heavy lifting; the shorter long poll is a floor
+ * in case turbo poll backs off. */
+static void start_fast_poll(void) {
+  zb_zdo_pim_set_long_poll_interval(FAST_POLL_INTERVAL_MS);
+  zb_zdo_pim_permit_turbo_poll(true);
+  zb_zdo_pim_start_turbo_poll_continuous(FAST_POLL_DURATION_MS);
+  esp_zb_scheduler_alarm_cancel(restore_long_poll_cb, 0);
+  esp_zb_scheduler_alarm(restore_long_poll_cb, 0, FAST_POLL_DURATION_MS);
+  ESP_LOGI(TAG, "Fast poll %d ms for %d s", FAST_POLL_INTERVAL_MS, FAST_POLL_DURATION_MS / 1000);
 }
 
 void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct) {
@@ -53,17 +147,21 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct) {
         esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
       } else {
         ESP_LOGI(TAG, "Device rebooted");
-        zb_connected = true;
+        network_online();
       }
     } else {
-      /* commissioning failed */
-      ESP_LOGW(TAG, "Failed to initialize Zigbee stack (status: %s), restart device", esp_err_to_name(err_status));
-      // esp_restart();
+      /* (Re)join reported a failure: confirm the real state a bit later, see connection_check_cb(). */
+      ESP_LOGW(TAG, "Failed to initialize Zigbee stack (status: %s)", esp_err_to_name(err_status));
+      zb_connected = false;
+      stay_awake(false);
+      esp_zb_scheduler_alarm_cancel(connection_check_cb, 0);
+      esp_zb_scheduler_alarm_cancel(connection_check_cb, 1);
+      esp_zb_scheduler_alarm(connection_check_cb, 0, REJOIN_CHECK_DELAY_MS);
     }
     break;
   case ESP_ZB_BDB_SIGNAL_STEERING:
     if (err_status == ESP_OK) {
-      zb_connected = true;
+      network_online();
       // if (ledTaskHandle != NULL){
       //   vTaskDelete(ledTaskHandle);
       //   ledTaskHandle = NULL;
@@ -94,8 +192,15 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct) {
     ESP_LOGI(TAG, "Zigbee can sleep");
 #ifdef USE_BATTERY_MOD
     // if( (millis() - last_battery_measurement_time) > 30000){
-    if( (millis() - last_battery_measurement_time) > MINUTES_TO_MS(READ_BATT_INTERVAL)){
-      batteryUpdate();
+    {
+      /* First measurement as soon as we are on the network, then every READ_BATT_INTERVAL,
+       * instead of waiting a full interval after power-up. */
+      static bool battery_measured_once = false;
+      bool first = zb_connected && !battery_measured_once;
+      if (first || (millis() - last_battery_measurement_time) > MINUTES_TO_MS(READ_BATT_INTERVAL)) {
+        battery_measured_once = true;
+        batteryUpdate();
+      }
     }
     if(autoSpray && (millis() - last_spray_time) > MINUTES_TO_MS(spray_interval)){
       last_spray_time = millis();
@@ -104,6 +209,14 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct) {
 #endif
     esp_zb_sleep_now();
     break;
+  case ESP_ZB_NLME_STATUS_INDICATION: {
+    /* Network-layer failure report (e.g. 0x09 parent link failure, 0x11 bad frame counter). */
+    esp_zb_zdo_signal_nwk_status_indication_params_t *nwk_status =
+        (esp_zb_zdo_signal_nwk_status_indication_params_t *)esp_zb_app_signal_get_params(p_sg_p);
+    ESP_LOGW(TAG, "NLME status indication: status 0x%02x, address 0x%04hx, unknown command 0x%02x",
+             nwk_status->status, nwk_status->network_addr, nwk_status->unknown_command_id);
+    break;
+  }
   default:
     ESP_LOGI(TAG, "ZDO signal: %s (0x%x), status: %s", esp_zb_zdo_signal_to_string(sig_type), sig_type, esp_err_to_name(err_status));
     break;
@@ -275,6 +388,7 @@ bool ZbGetStatus(void) {
 }
 
 void ZbSetup(void) {
+  stay_awake(true);
 
   esp_zb_platform_config_t config = {
       .radio_config = ESP_ZB_DEFAULT_RADIO_CONFIG(),
@@ -284,7 +398,7 @@ void ZbSetup(void) {
   
   ESP_ERROR_CHECK(esp_zb_platform_config(&config));
 
-  esp_zb_set_default_long_poll_interval(7500);
+  esp_zb_set_default_long_poll_interval(LONG_POLL_INTERVAL_MS);
 
   uint32_t interval_poll = esp_zb_get_default_long_poll_interval();
 

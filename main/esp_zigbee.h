@@ -6,6 +6,21 @@
 #define ED_AGING_TIMEOUT                ESP_ZB_ED_AGING_TIMEOUT_64MIN        /* aging timeout of device */
 #define ED_KEEP_ALIVE                   7500                                 /* 3000 millisecond */
 
+/* Poll intervals. After joining and after every boot, poll the parent often for a while
+ * so the coordinator's interview (descriptor requests, reads) reaches the device before
+ * its indirect message timeout, then fall back to the battery-friendly long poll. */
+#define LONG_POLL_INTERVAL_MS           7500
+#define FAST_POLL_INTERVAL_MS           1000
+#define FAST_POLL_DURATION_MS           120000
+
+/* After a failed (re)join: check the real network state after REJOIN_CHECK_DELAY_MS; if
+ * still off the network, restart the chip after a delay that doubles on each consecutive
+ * failed restart, between these bounds. */
+#define REJOIN_CHECK_DELAY_MS           15000
+#define RESTART_DELAY_MIN_MS            60000
+#define RESTART_DELAY_MAX_MS            (30 * 60 * 1000)
+
+
 
 #define ESP_ZB_PRIMARY_CHANNEL_MASK     ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK /* Zigbee primary channel mask use in the example */
 
